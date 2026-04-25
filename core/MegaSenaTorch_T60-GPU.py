@@ -22,18 +22,18 @@ parameters = {
         "output_size": 1,
         "learning_rate": 0.01,
         "weight_decay": 0.01,
-        "train_epochs": 100,
+        "train_epochs": 500,
         "state_path": "./networks/state"
     },
     "quantidade_numeros": 6,
-    "quantidade_jogos": 10,
+    "quantidade_jogos": 5,
     "expurgo_apostas_recentes": 0,
     "expurgo": 5000,
-    "limite_duplicados": 0,
+    "limite_duplicados": 4,
     "ratio_minimo": 100,
     "taxa_classificacao": 10,
-    "fazer_previsao": True,
-    "inferir_chutes": False,
+    "fazer_previsao": False,
+    "inferir_chutes": True,
     "atualizar_base_resultados": False,
     "modo_treino": False
 }
