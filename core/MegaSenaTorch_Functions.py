@@ -4,7 +4,7 @@ from core.Loteria import Loteria
 
 
 def extrair_resultados(download: list,
-                       quantidade_numeros: int = 6,
+                       quantidade_numeros_resultado: int = 6,
                        menor_numero: int = 1,
                        maior_numero: int = 60):
     concursos = list()
@@ -14,16 +14,13 @@ def extrair_resultados(download: list,
 
     for indice, row in enumerate(download):
         try:
-            if row is None or len(row) < quantidade_numeros + 2:
+            if row is None or len(row) < quantidade_numeros_resultado + 2:
                 raise ValueError("linha incompleta")
 
             concurso = int(row[0])
-            numeros = [int(numero) for numero in row[1:quantidade_numeros + 1]]
-            rotulo = row[quantidade_numeros + 1]
+            numeros = [int(numero) for numero in row[1:quantidade_numeros_resultado + 1]]
+            rotulo = row[quantidade_numeros_resultado + 1]
             float(rotulo)
-
-            if len(set(numeros)) != quantidade_numeros:
-                raise ValueError("números duplicados")
 
             if any(numero < menor_numero or numero > maior_numero for numero in numeros):
                 raise ValueError("número fora do intervalo")
@@ -48,14 +45,42 @@ def extrair_resultados(download: list,
     }
 
 
+def excede_limite_duplicados(aposta: list,
+                             conjuntos_referencia: list,
+                             limite_numeros_comuns: int) -> bool:
+    conjunto_aposta = set(aposta)
+    return any(len(conjunto_aposta.intersection(referencia)) > limite_numeros_comuns
+               for referencia in conjuntos_referencia)
+
+
+def verificar_duplicidade_entre_apostas(apostas: list,
+                                        limite_numeros_comuns: int) -> list:
+    violacoes = list()
+    conjuntos = [set(aposta) for aposta in apostas]
+
+    for indice_a in range(len(conjuntos)):
+        for indice_b in range(indice_a + 1, len(conjuntos)):
+            comuns = sorted(conjuntos[indice_a].intersection(conjuntos[indice_b]))
+            if len(comuns) > limite_numeros_comuns:
+                violacoes.append({
+                    "indice_a": indice_a,
+                    "indice_b": indice_b,
+                    "aposta_a": apostas[indice_a],
+                    "aposta_b": apostas[indice_b],
+                    "numeros_comuns": comuns
+                })
+
+    return violacoes
+
+
 def gerar_aposta(loteria: Loteria,
                  esperados: list,
-                 expurgo: int,
-                 ratio_minimo: float,
-                 limite_duplicados: int,
+                 janela_expurgo_resultados: int,
+                 percentual_minimo_aprovacao: float,
+                 limite_numeros_comuns: int,
                  max_tentativas: int = None):
-    if expurgo > 0:
-        janela = list(esperados[-expurgo:])
+    if janela_expurgo_resultados > 0:
+        janela = list(esperados[-janela_expurgo_resultados:])
     else:
         janela = list(esperados)
 
@@ -72,10 +97,9 @@ def gerar_aposta(loteria: Loteria,
         tentativa += 1
         loteria.gerar_aposta()
         candidata = list(loteria.aposta_candidata)
-        conjunto_candidata = set(candidata)
 
         aprovadas = sum(1 for row in conjuntos_janela
-                        if len(conjunto_candidata.intersection(row)) <= limite_duplicados)
+                        if not excede_limite_duplicados(candidata, [row], limite_numeros_comuns))
         ratio = (aprovadas / total_janela) * 100
 
         if ratio > melhor_ratio:
@@ -85,7 +109,7 @@ def gerar_aposta(loteria: Loteria,
         if tentativa % 1000 == 0:
             print(f"Filtro: {tentativa} tentativas | melhor ratio={melhor_ratio:.2f}%", flush=True)
 
-        if ratio >= ratio_minimo:
+        if ratio >= percentual_minimo_aprovacao:
             return {
                 "sucesso": True,
                 "aposta": candidata,
@@ -107,24 +131,27 @@ def gerar_aposta(loteria: Loteria,
     }
 
 
-def apostas_to_tensor(apostas: list, quantidade_numeros: int = 60):
-    tensor = torch.zeros(len(apostas), quantidade_numeros)
+def apostas_to_tensor(apostas: list, tamanho_entrada: int = 60, offset_entrada: int = 1):
+    tensor = torch.zeros(len(apostas), tamanho_entrada)
 
     if not apostas:
         return tensor
 
-    indices = torch.tensor(apostas, dtype=torch.long) - 1
+    indices = torch.tensor(apostas, dtype=torch.long) - offset_entrada
+    if indices.min().item() < 0 or indices.max().item() >= tamanho_entrada:
+        raise ValueError("Número fora do intervalo do template")
+
     tensor[torch.arange(len(apostas)).unsqueeze(1), indices] = 1
 
     return tensor
 
 
-def aposta_to_tensor(aposta: list, quantidade_numeros: int = 60):
-    return apostas_to_tensor([aposta], quantidade_numeros)
+def aposta_to_tensor(aposta: list, tamanho_entrada: int = 60, offset_entrada: int = 1):
+    return apostas_to_tensor([aposta], tamanho_entrada, offset_entrada)
 
 
-def features_to_tensor(features: list, quantidade_numeros: int = 60):
-    return apostas_to_tensor(features, quantidade_numeros)
+def features_to_tensor(features: list, tamanho_entrada: int = 60, offset_entrada: int = 1):
+    return apostas_to_tensor(features, tamanho_entrada, offset_entrada)
 
 
 def label_to_tensor(labels: list):

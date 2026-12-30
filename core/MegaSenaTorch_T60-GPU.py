@@ -1,10 +1,14 @@
 import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import torch
 from torch.utils.data import TensorDataset
 
 from core.Loteria import Loteria
-from core.MegaSenaTorch_Functions import apostas_to_tensor, extrair_resultados, features_to_tensor, gerar_aposta, label_to_tensor
+from core.MegaSenaTorch_Functions import apostas_to_tensor, excede_limite_duplicados, extrair_resultados, \
+    features_to_tensor, gerar_aposta, label_to_tensor, verificar_duplicidade_entre_apostas
 from core.MegaSena_Updates import atualizar_base_historica
 from core.networks.LoteriaNNTorch import LoteriaNNTorch
 from repository.ApostaCandidataRepository import ApostaCandidataRepository
@@ -14,30 +18,33 @@ from repository.ResultadoRepository import MegaSenaResultadoRepository
 # todo Regulagem de parâmetros
 parameters = {
     "network": {
-        "input_size": 60,
-        "hidden_size": 120,
+        "hidden_size": 256,
         "output_size": 1,
-        "learning_rate": 0.005,
-        "weight_decay": 0.07,
-        "train_epochs": 1000,
-        "state_path": "./networks/state"
+        "layers": 1,
+        "learning_rate": 1e-3,
+        "weight_decay": 2e-5,
+        "train_epochs": 500,
+        "state_path": "./core/networks/state"
     },
-    "quantidade_numeros": 6,
-    "quantidade_jogos": 5,
-    "expurgo_apostas_recentes": 0,
-    "expurgo": 5000,
-    "limite_duplicados": 3,
-    "ratio_minimo": 100,
-    "taxa_classificacao": 0.95,
-    "fazer_previsao": True,
-    "inferir_chutes": True,
+    "quantidade_numeros_aposta": 6,
+    "quantidade_numeros_resultado": 6,
+    "template_minimo": 1,
+    "template_maximo": 60,
+    "quantidade_apostas": 10,
+    "janela_expurgo_resultados": 0,
+    "limite_numeros_comuns": 1,
+    "percentual_minimo_aprovacao": 100,
+    "score_minimo": 1,
+    "usar_previsao_rede": True,
+    "filtrar_por_historico": True,
+    "persistir_apostas_candidatas": False,
     "atualizar_base_resultados": False,
-    "modo_treino": False,
-    "quantidade_testes": 500,
-    "max_tentativas_por_aposta": None,
-    "max_tentativas_geracao": None,
-    "tamanho_lote_inferencia": 64,
-    "aceitar_melhor_esforco": False
+    "treinar_modelo": False,
+    "quantidade_testes_validacao": 100,
+    "max_tentativas_por_aposta": 1,
+    "max_candidatas_geracao": 1000,
+    "tamanho_lote_inferencia": 100,
+    "aceitar_melhor_candidata_fallback": True
 }
 
 
@@ -61,19 +68,74 @@ def calcular_metricas_regressao(predicoes, alvos):
     }
 
 
+def validar_parameters(parameters: dict):
+    template_minimo = parameters["template_minimo"]
+    template_maximo = parameters["template_maximo"]
+    tamanho_template = template_maximo - template_minimo + 1
+
+    if template_minimo < 1 or template_maximo <= template_minimo:
+        raise ValueError("template_minimo/template_maximo inválidos")
+
+    if parameters["quantidade_numeros_aposta"] <= 0 or parameters["quantidade_numeros_aposta"] > tamanho_template:
+        raise ValueError("quantidade_numeros_aposta inválida para o template")
+
+    if parameters["quantidade_numeros_resultado"] <= 0 or parameters["quantidade_numeros_resultado"] > tamanho_template:
+        raise ValueError("quantidade_numeros_resultado inválida para o template")
+
+    if parameters["quantidade_apostas"] <= 0:
+        raise ValueError("quantidade_apostas deve ser maior que zero")
+
+    if parameters["janela_expurgo_resultados"] < 0:
+        raise ValueError("janela_expurgo_resultados não pode ser negativa")
+
+    limite_maximo_util = min(parameters["quantidade_numeros_aposta"],
+                             parameters["quantidade_numeros_resultado"])
+    if not 0 <= parameters["limite_numeros_comuns"] < limite_maximo_util:
+        raise ValueError("limite_numeros_comuns deve ser menor que a menor quantidade de números")
+
+    if not 0 <= parameters["percentual_minimo_aprovacao"] <= 100:
+        raise ValueError("percentual_minimo_aprovacao deve estar entre 0 e 100")
+
+    if parameters["quantidade_testes_validacao"] <= 0:
+        raise ValueError("quantidade_testes_validacao deve ser maior que zero")
+
+    if parameters["tamanho_lote_inferencia"] <= 0:
+        raise ValueError("tamanho_lote_inferencia deve ser maior que zero")
+
+    for chave in ("max_tentativas_por_aposta", "max_candidatas_geracao"):
+        valor = parameters[chave]
+        if valor is not None and valor <= 0:
+            raise ValueError(f"{chave} deve ser None ou maior que zero")
+
+    if parameters["atualizar_base_resultados"] and parameters["quantidade_numeros_resultado"] != 6:
+        raise ValueError("atualizar_base_resultados só suporta resultados de 6 dezenas")
+
+
+def obter_dimensoes_entrada(parameters: dict):
+    tamanho_entrada = parameters["template_maximo"] - parameters["template_minimo"] + 1
+    return tamanho_entrada, parameters["template_minimo"]
+
+
+def montar_colunas_resultados(quantidade_numeros_resultado: int) -> str:
+    colunas = ["Concurso"]
+    colunas.extend(f"Coluna{indice}" for indice in range(1, quantidade_numeros_resultado + 1))
+    colunas.append("Ganhadores")
+    return ", ".join(colunas)
+
+
 def gerar_candidata(loteria: Loteria, historico: list, parameters: dict):
-    if parameters["inferir_chutes"]:
+    if parameters["filtrar_por_historico"]:
         filtro = gerar_aposta(loteria=loteria,
                               esperados=historico,
-                              expurgo=parameters["expurgo"],
-                              ratio_minimo=parameters["ratio_minimo"],
-                              limite_duplicados=parameters["limite_duplicados"],
+                              janela_expurgo_resultados=parameters["janela_expurgo_resultados"],
+                              percentual_minimo_aprovacao=parameters["percentual_minimo_aprovacao"],
+                              limite_numeros_comuns=parameters["limite_numeros_comuns"],
                               max_tentativas=parameters["max_tentativas_por_aposta"])
 
         if filtro["sucesso"]:
             return filtro["aposta"], filtro
 
-        if parameters["aceitar_melhor_esforco"] and filtro["melhor_aposta"] is not None:
+        if parameters["aceitar_melhor_candidata_fallback"] and filtro["melhor_aposta"] is not None:
             return filtro["melhor_aposta"], filtro
 
         return None, filtro
@@ -89,12 +151,12 @@ def gerar_candidata(loteria: Loteria, historico: list, parameters: dict):
     }
 
 
-def pontuar_candidatas(network: LoteriaNNTorch, apostas: list, device, input_size: int):
+def pontuar_candidatas(network: LoteriaNNTorch, apostas: list, device, tamanho_entrada: int, offset_entrada: int):
     if not apostas:
         return list()
 
     with torch.no_grad():
-        tensor = apostas_to_tensor(apostas, input_size).to(device)
+        tensor = apostas_to_tensor(apostas, tamanho_entrada, offset_entrada).to(device)
         predicoes = network(tensor).squeeze(1).cpu().tolist()
 
     return [float(score) for score in predicoes]
@@ -114,24 +176,27 @@ def gerar_apostas(loteria: Loteria,
         "rejeitadas_filtro": 0,
         "fallback_melhor_esforco": 0,
         "rejeitadas_score": 0,
+        "rejeitadas_duplicadas": 0,
         "selecionadas": 0,
         "lotes_processados": 0,
         "melhor_score": None
     }
 
+    tamanho_entrada, offset_entrada = obter_dimensoes_entrada(parameters)
     selecionadas = list()
+    selecionadas_conjuntos = list()
     candidatas_vistas = set()
     interromper = False
-    max_candidatas = parameters["max_tentativas_geracao"]
+    max_candidatas = parameters["max_candidatas_geracao"]
 
-    while (len(selecionadas) < parameters["quantidade_jogos"]
+    while (len(selecionadas) < parameters["quantidade_apostas"]
            and (max_candidatas is None or estatisticas["candidatas_geradas"] < max_candidatas)
            and not interromper):
         lote = list()
         limite_lote = parameters["tamanho_lote_inferencia"]
 
-        if not parameters["fazer_previsao"]:
-            limite_lote = min(limite_lote, parameters["quantidade_jogos"] - len(selecionadas))
+        if not parameters["usar_previsao_rede"]:
+            limite_lote = min(limite_lote, parameters["quantidade_apostas"] - len(selecionadas))
 
         while (len(lote) < limite_lote
                and (max_candidatas is None or estatisticas["candidatas_geradas"] < max_candidatas)):
@@ -148,7 +213,8 @@ def gerar_apostas(loteria: Loteria,
 
             estatisticas["candidatas_geradas"] += 1
 
-            if filtro.get("sucesso") is False:
+            fallback = filtro.get("sucesso") is False
+            if fallback:
                 estatisticas["fallback_melhor_esforco"] += 1
 
             chave = tuple(aposta)
@@ -158,20 +224,25 @@ def gerar_apostas(loteria: Loteria,
 
             candidatas_vistas.add(chave)
             estatisticas["candidatas_unicas"] += 1
-            lote.append(aposta)
+            lote.append({
+                "aposta": aposta,
+                "fallback": fallback,
+                "melhor_ratio": filtro.get("melhor_ratio")
+            })
 
         if not lote:
             break
 
-        if parameters["fazer_previsao"]:
+        if parameters["usar_previsao_rede"]:
             scores = pontuar_candidatas(network=network,
-                                        apostas=lote,
+                                        apostas=[item["aposta"] for item in lote],
                                         device=device,
-                                        input_size=parameters["network"]["input_size"])
+                                        tamanho_entrada=tamanho_entrada,
+                                        offset_entrada=offset_entrada)
         else:
             scores = [None] * len(lote)
 
-        if parameters["fazer_previsao"]:
+        if parameters["usar_previsao_rede"]:
             melhores_scores = [score for score in scores if score is not None and score == score]
             if melhores_scores:
                 melhor_lote = max(melhores_scores)
@@ -183,24 +254,32 @@ def gerar_apostas(loteria: Loteria,
                        reverse=True)
 
         for indice in ordem:
-            if len(selecionadas) >= parameters["quantidade_jogos"]:
+            if len(selecionadas) >= parameters["quantidade_apostas"]:
                 break
 
-            aposta = lote[indice]
+            item = lote[indice]
+            aposta = item["aposta"]
             score = scores[indice]
 
-            if parameters["fazer_previsao"] and (score is None or not score >= parameters["taxa_classificacao"]):
+            if parameters["usar_previsao_rede"] and (score is None or not score >= parameters["score_minimo"]):
                 estatisticas["rejeitadas_score"] += 1
+                continue
+
+            if excede_limite_duplicados(aposta, selecionadas_conjuntos, parameters["limite_numeros_comuns"]):
+                estatisticas["rejeitadas_duplicadas"] += 1
                 continue
 
             selecionadas.append({
                 "aposta": aposta,
-                "score": score
+                "score": score,
+                "fallback": item["fallback"],
+                "melhor_ratio": item["melhor_ratio"]
             })
+            selecionadas_conjuntos.append(set(aposta))
             loteria.apostas.append(aposta)
             estatisticas["selecionadas"] = len(selecionadas)
 
-            if parameters["fazer_previsao"] and apostaCandidataRepository is not None:
+            if parameters["usar_previsao_rede"] and apostaCandidataRepository is not None:
                 apostaCandidataRepository.cadastrar_aposta_candidata(aposta, f"{score:.2f}")
 
         estatisticas["lotes_processados"] += 1
@@ -208,8 +287,18 @@ def gerar_apostas(loteria: Loteria,
             melhor_score = estatisticas["melhor_score"]
             melhor_score_texto = f"{melhor_score:.4f}" if melhor_score is not None else "-"
             print(f"Inferência: {estatisticas['candidatas_geradas']} candidatas | "
-                  f"selecionadas {len(selecionadas)}/{parameters['quantidade_jogos']} | "
-                  f"melhor score={melhor_score_texto} taxa={parameters['taxa_classificacao']}", flush=True)
+                  f"selecionadas {len(selecionadas)}/{parameters['quantidade_apostas']} | "
+                  f"melhor score={melhor_score_texto} taxa={parameters['score_minimo']}", flush=True)
+
+    violacoes = verificar_duplicidade_entre_apostas(
+        [item["aposta"] for item in selecionadas],
+        parameters["limite_numeros_comuns"])
+    if violacoes:
+        estatisticas["duplicadas_entre_selecionadas"] = len(violacoes)
+        for violacao in violacoes:
+            print(f"Aviso: apostas #{violacao['indice_a'] + 1} e #{violacao['indice_b'] + 1} "
+                  f"compartilham {len(violacao['numeros_comuns'])} número(s): "
+                  f"{formatar_aposta(violacao['numeros_comuns'])}")
 
     return selecionadas, estatisticas
 
@@ -224,13 +313,14 @@ def exibir_codigo_apostas(selecionadas: list):
     print("apostas = [")
     for indice, item in enumerate(selecionadas):
         virgula = "," if indice < len(selecionadas) - 1 else ""
-        print(f"    {item['aposta']}{virgula}")
+        comentario = "  # fallback" if item.get("fallback") else ""
+        print(f"    {item['aposta']}{virgula}{comentario}")
     print("]")
 
 
 def exibir_relatorio(selecionadas: list,
                      estatisticas: dict,
-                     quantidade_numeros: int,
+                     quantidade_numeros_resultado: int,
                      expectativa: set,
                      ultimo_concurso):
     print("\n=== Relatório de apostas ===")
@@ -244,12 +334,16 @@ def exibir_relatorio(selecionadas: list,
         aposta = item["aposta"]
         score = item["score"]
         acertos = sorted(set(aposta).intersection(expectativa))
-        acuracia = (len(acertos) / quantidade_numeros) * 100
+        acuracia = (len(acertos) / quantidade_numeros_resultado) * 100
         score_texto = f"{score:.4f}" if score is not None else "não avaliada"
 
-        print(f"#{indice} [{formatar_aposta(aposta)}] "
+        marcador = " [FALLBACK]" if item.get("fallback") else ""
+        melhor_ratio = item.get("melhor_ratio")
+        ratio_texto = f" melhor_ratio={melhor_ratio:.2f}%" if melhor_ratio is not None else ""
+
+        print(f"#{indice} [{formatar_aposta(aposta)}]{marcador} "
               f"score={score_texto} acertos={len(acertos)} ({acuracia:.1f}%) "
-              f"-> {formatar_aposta(acertos)}")
+              f"-> {formatar_aposta(acertos)}{ratio_texto}")
 
     print(f"Candidatas geradas: {estatisticas['candidatas_geradas']} | "
           f"únicas: {estatisticas['candidatas_unicas']} | "
@@ -260,18 +354,26 @@ def exibir_relatorio(selecionadas: list,
           f"rejeitadas={estatisticas['rejeitadas_filtro']} "
           f"fallback={estatisticas['fallback_melhor_esforco']} | "
           f"score rejeitadas={estatisticas['rejeitadas_score']} | "
+          f"duplicadas selecionadas={estatisticas['rejeitadas_duplicadas']} | "
           f"melhor score={melhor_score_texto}")
 
     exibir_codigo_apostas(selecionadas)
 
 
 def mega_sena():
+    validar_parameters(parameters)
+
     device = obter_dispositivo()
     print(f"Dispositivo: {device}")
 
-    network = LoteriaNNTorch(input_size=parameters["network"]["input_size"],
+    tamanho_entrada, offset_entrada = obter_dimensoes_entrada(parameters)
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    state_path = os.path.join(project_root, parameters["network"]["state_path"])
+
+    network = LoteriaNNTorch(input_size=tamanho_entrada,
                              hidden_size=parameters["network"]["hidden_size"],
-                             output_size=parameters["network"]["output_size"])
+                             output_size=parameters["network"]["output_size"],
+                             layers=parameters["network"]["layers"])
     network.to(device)
 
     database = MySQLDatabase()
@@ -283,25 +385,29 @@ def mega_sena():
 
     try:
         resultadoRepository = MegaSenaResultadoRepository(database=database)
-        apostaCandidataRepository = ApostaCandidataRepository(database=database)
+        apostaCandidataRepository = (
+            ApostaCandidataRepository(database=database)
+            if parameters["persistir_apostas_candidatas"]
+            else None
+        )
 
-        loteria = Loteria(quantidade_numeros=parameters["quantidade_numeros"],
-                          quantidade_apostas=parameters["quantidade_jogos"])
-        loteria.set_template_aposta(primeiro_numero=1, ultimo_numero=60)
+        loteria = Loteria(quantidade_numeros=parameters["quantidade_numeros_aposta"])
+        loteria.set_template_aposta(primeiro_numero=parameters["template_minimo"],
+                                    ultimo_numero=parameters["template_maximo"])
 
         if parameters["atualizar_base_resultados"]:
             atualizar_base_historica(database=database)
 
         download = resultadoRepository.listar_resultados(
-            "Concurso, Coluna1, Coluna2, Coluna3, Coluna4, Coluna5, Coluna6, Ganhadores")
+            montar_colunas_resultados(parameters["quantidade_numeros_resultado"]))
 
         if not download:
             raise ValueError("Nenhum resultado encontrado na base de dados")
 
         dados = extrair_resultados(download=download,
-                                   quantidade_numeros=parameters["quantidade_numeros"],
-                                   menor_numero=1,
-                                   maior_numero=60)
+                                   quantidade_numeros_resultado=parameters["quantidade_numeros_resultado"],
+                                   menor_numero=parameters["template_minimo"],
+                                   maior_numero=parameters["template_maximo"])
 
         if dados["invalidos"]:
             print(f"Aviso: {len(dados['invalidos'])} registro(s) inválido(s) ignorado(s).")
@@ -312,7 +418,7 @@ def mega_sena():
         y_data = dados["labels"]
         concursos = dados["concursos"]
         k = len(x_data)
-        quantidade_testes = parameters["quantidade_testes"]
+        quantidade_testes = parameters["quantidade_testes_validacao"]
 
         if quantidade_testes <= 0 or k <= quantidade_testes:
             raise ValueError(f"Dados insuficientes: {k} registros para {quantidade_testes} teste(s)")
@@ -331,10 +437,10 @@ def mega_sena():
               f"Teste: {quantidade_testes} | Último concurso: {ultimo_concurso}")
         print(f"Teste cronológico: concursos {test_concursos[0]} a {test_concursos[-1]}")
 
-        if parameters["modo_treino"]:
-            dataset = TensorDataset(features_to_tensor(train_x, parameters["network"]["input_size"]),
+        if parameters["treinar_modelo"]:
+            dataset = TensorDataset(features_to_tensor(train_x, tamanho_entrada, offset_entrada),
                                     label_to_tensor(train_y))
-            x_test_tensor = features_to_tensor(test_x, parameters["network"]["input_size"])
+            x_test_tensor = features_to_tensor(test_x, tamanho_entrada, offset_entrada)
             y_test_tensor = label_to_tensor(test_y)
 
             network.calibrate_loss(dataset,
@@ -344,7 +450,7 @@ def mega_sena():
                                    device=device,
                                    progresso_a_cada=50)
 
-            network.export_network(parameters["network"]["state_path"])
+            network.export_network(state_path)
 
             network.eval()
             with torch.no_grad():
@@ -355,8 +461,7 @@ def mega_sena():
             print("\n=== Relatório de treinamento ===")
             print(f"MAE: {metricas['mae']:.4f} | RMSE: {metricas['rmse']:.4f}")
         else:
-            if parameters["fazer_previsao"]:
-                state_path = parameters["network"]["state_path"]
+            if parameters["usar_previsao_rede"]:
                 state_file = os.path.join(state_path, "state_network")
 
                 if not os.path.exists(state_file):
@@ -367,15 +472,15 @@ def mega_sena():
                 network.eval()
 
             selecionadas, estatisticas = gerar_apostas(loteria=loteria,
-                                                        network=network,
-                                                        historico=x_data,
-                                                        parameters=parameters,
-                                                        device=device,
-                                                        apostaCandidataRepository=apostaCandidataRepository)
+                                                       network=network,
+                                                       historico=x_data,
+                                                       parameters=parameters,
+                                                       device=device,
+                                                       apostaCandidataRepository=apostaCandidataRepository)
 
             exibir_relatorio(selecionadas=selecionadas,
                              estatisticas=estatisticas,
-                             quantidade_numeros=parameters["quantidade_numeros"],
+                             quantidade_numeros_resultado=parameters["quantidade_numeros_resultado"],
                              expectativa=expectativa,
                              ultimo_concurso=ultimo_concurso)
 
