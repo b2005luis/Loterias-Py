@@ -28,4 +28,8 @@ class MySQLDatabase():
             print(error.__str__())
 
     def close_connection(self):
-        self.connection.close()
+        if self.connection is not None:
+            try:
+                self.connection.close()
+            finally:
+                self.connection = None

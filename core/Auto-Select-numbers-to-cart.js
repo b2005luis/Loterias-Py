@@ -1,14 +1,14 @@
-let jogos = [
-   [6, 37, 42, 50, 58, 59],
-   [4, 6, 15, 36, 37, 51],
-   [7, 22, 40, 52, 54, 56],
-   [4, 5, 7, 21, 24, 41],
-   [6, 9, 22, 29, 34, 38],
-   [2, 4, 36, 38, 45, 46],
-   [14, 15, 17, 37, 42, 43],
-   [4, 15, 17, 31, 36, 56],
-   [8, 11, 20, 48, 51, 53],
-   [10, 18, 23, 25, 29, 33]
+let apostas = [
+    [2, 3, 10, 18, 42, 55],
+    [6, 15, 34, 36, 48, 56],
+    [5, 6, 8, 11, 53, 58],
+    [7, 18, 23, 25, 32, 35],
+    [13, 21, 24, 38, 45, 53],
+    [6, 19, 27, 28, 45, 49],
+    [14, 29, 30, 36, 44, 47],
+    [5, 7, 19, 31, 33, 36],
+    [3, 16, 39, 54, 58, 60],
+    [10, 20, 34, 43, 44, 53]
 ];
 
 function marcarJogo(jogo) {
@@ -18,7 +18,7 @@ function marcarJogo(jogo) {
     });
 }
 
-jogos.forEach(function (jogo) {
+apostas.forEach(function (jogo) {
     marcarJogo(jogo);
     document.querySelector("#colocarnocarrinho").click();
     window.location.href = "https://www.loteriasonline.caixa.gov.br/silce-web/#/mega-sena";
